@@ -25,6 +25,7 @@
 """
 
 import asyncio
+import random
 import json
 import sys
 import time
@@ -57,9 +58,10 @@ FRAME_TIMEOUT = 10      # その後の 1 枚を待つ最大の秒数（撮影は
 
 # 自動の見回し（M5-5）
 PATROL_SECONDS = 30     # 1 方向ごとの間隔
-# 回る向き (yaw, pitch)。下の段を左→右、上の段を右→左（端から端へ一気に振らない）
-PATROL = [(-90, 10), (-45, 10), (0, 10), (45, 10), (90, 10),
-          (90, 40), (45, 40), (0, 40), (-45, 40), (-90, 40)]
+# 見る角度の範囲（M7-1）。毎回この範囲から無作為に選ぶ（決まった向きを回らない）。
+# 上下は 20 度より上だとほぼ天井なので、データ集めの間は下だけにする（M6-5）
+PATROL_YAW = (-110, 110)   # 左右（最小, 最大）。動けるのは ±128
+PATROL_PITCH = (3, 15)     # 上下（最小, 最大）。動けるのは 3〜87
 
 
 def make_packet(kind: int, payload: bytes = b"") -> bytes:
@@ -216,29 +218,28 @@ def now() -> str:
 
 
 async def patrol():
-    """自動の見回し。PATROL_SECONDS ごとに、PATROL の向きを順に look する。"""
-    i = 0  # 次に見る向きの番号（PATROL の何番目か）
+    """自動の見回し（M7-1）。PATROL_SECONDS ごとに、範囲の中から無作為に選んだ角度を look する。"""
     while True:
         await asyncio.sleep(PATROL_SECONDS)
         if not patrol_on or robot is None:
             continue
-        # TODO 18：PATROL の i 番目の向きを取り出して look する。
-        #   ・画像が来なかったら（None）、「会話中？」と 1 行表示して、i は進めない（同じ向きを次にやり直す）。
-        #   ・説明が返ったら、時刻・向き・説明文を 1 行表示して、i を 1 進める。最後まで行ったら 0 に戻す。
-        #   ・VLM が止まっているなどでエラーになっても見回し全体が止まらないように、look は try で囲み、
-        #     except Exception as e: で受けて 1 行表示する（i は進めない）。
-        #   ヒント：yaw, pitch = PATROL[i]
-        #           「1 進めて、最後まで行ったら 0」は i = (i + 1) % len(PATROL)（% は割った余り）
-        #           時刻は now()（上に用意した）
+        # TODO 19：PATROL_YAW と PATROL_PITCH の範囲から、角度を 1 つずつ無作為に選んで look する。
+        #   ・選んだ角度は整数にする（首の角度は整数で送っている）。
+        #   ・画像が来なかったら（None）、「会話中？」と 1 行表示する（M5-5 と同じ。やり直しはしなくてよい。次は別の角度を選ぶ）。
+        #   ・説明が返ったら、時刻・角度・保存したファイル名・説明文を表示する（今までと同じ形でよい）。
+        #   ・look は try で囲み、except Exception as e: で受けて 1 行表示する（今までと同じ）。
+        #   ヒント：random.randint(最小, 最大) は「最小以上、最大以下」の整数を 1 つ無作為に返す。
+        #           範囲は PATROL_YAW[0]（最小）と PATROL_YAW[1]（最大）で取り出せる。
+        #           時刻は now()
+        yaw = random.randint(PATROL_YAW[0], PATROL_YAW[1])
+        pitch = random.randint(PATROL_PITCH[0], PATROL_PITCH[1])
         try:
-            yaw, pitch = PATROL[i]
             result = await look(yaw, pitch)
             if result is None:
-                print("会話中？")
+                print("画像が来ない（会話中？）")
             else:
                 path, text, seconds = result
-                print(f"  見た：{path.name} (VLM {seconds:.1f} 秒)\n  説明文 {text}")
-                i = (i + 1) % len(PATROL)
+                print(f"{now()} 見た ({yaw}, {pitch})：{path.name} (VLM {seconds:.1f} 秒)\n  説明文 {text}")
         except Exception as e:
             print(e)
 
