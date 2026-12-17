@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["websockets>=13"]
+# dependencies = ["websockets>=13", "numpy", "opencv-python-headless"]
 # ///
 """体サーバー（最小版）。スタックチャンの「体の電話」（WS-Avatar）を受ける。
 
@@ -35,7 +35,11 @@ from pathlib import Path
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosedError
 
+import cv2
+import numpy as np
+
 import memory  # 同じフォルダの memory.py（見たものを SQLite に記録する）
+from direction_map import DirectionMap  # 同じフォルダの direction_map.py（方向の地図、M8）
 import vision  # 同じフォルダの vision.py（VLM に写真を説明させる）
 
 PORT = 8100
@@ -62,6 +66,12 @@ PATROL_SECONDS = 10     # 1 方向ごとの間隔
 # 上下は 20 度より上だとほぼ天井なので、データ集めの間は下だけにする（M6-5）
 PATROL_YAW = (-110, 110)   # 左右（最小, 最大）。動けるのは ±128
 PATROL_PITCH = (3, 15)     # 上下（最小, 最大）。動けるのは 3〜87
+
+# 方向の地図（M8-3）。起動のたびに新しく作る（電源を入れ直したり置き直したりすると本体の向きが変わるため。
+# 保存した地図を続きから使うのは M9 から）
+MAP_PATH = Path(__file__).parent / "direction_map.npz"    # 地図の保存先（GitHub には上げない）
+MAP_IMAGE = Path(__file__).parent / "direction_map.jpg"   # 地図の絵（目で見る用）
+MAP_SAVE_EVERY = 30                                        # 何回見るごとに保存するか（10 秒ごとなら約 7 分）
 
 
 def make_packet(kind: int, payload: bytes = b"") -> bytes:
@@ -114,6 +124,10 @@ latest_frame = None   # 最後に届いた画像：(届いた時刻, JPEG のバ
 patrol_on = False     # 自動の見回しをしているか
 # look を 1 度に 1 つだけ動かすための鍵（手で打った look と見回しの look が混ざらないように）
 look_lock = asyncio.Lock()
+# 方向の地図（M8-3）
+dmap = DirectionMap()
+looks_since_save = 0      # 前に地図を保存してから何回見たか
+last_look_at = None       # 前に見た時刻（time.monotonic()）。N7：前の見回しからどれだけたったか
 
 
 async def heartbeat(ws):
@@ -193,6 +207,7 @@ async def look_unlocked(yaw: int, pitch: int):
         await robot.send(make_packet(START_CAMERA))
         camera_on = True
     await robot.send(make_packet(CONTROL_MOTION, motion_json(yaw, pitch, LOOK_SPEED).encode()))
+    moved_at = time.monotonic()
     await asyncio.sleep(SETTLE_SECONDS)
     since = time.monotonic()  # これより後に届いた画像なら、首が止まってから撮ったもの
     # TODO 13：since より後に届いた画像を待つ。FRAME_TIMEOUT 秒たっても来なければ None を返す。
@@ -206,11 +221,47 @@ async def look_unlocked(yaw: int, pitch: int):
             return None
         else:
             await asyncio.sleep(0.1)
-    jpeg = latest_frame[1]
+    arrived, jpeg = latest_frame
     path = save_jpeg(jpeg)
     text, seconds = await vision.describe(jpeg)
-    memory.save(yaw, pitch, text, path.name, seconds)
-    return path, text, seconds
+    observation_id = memory.save(yaw, pitch, text, path.name, seconds)
+    novelty = await look_map(observation_id, jpeg, yaw, pitch, arrived - moved_at)
+    return path, text, seconds, novelty
+
+
+def update_map(jpeg: bytes, yaw: int, pitch: int):
+    """写真を方向の地図に入れて、(結果, 切り替わりのマスの数, 知らない見た目のマスの数, かかったミリ秒) を返す。"""
+    start = time.perf_counter()
+    bgr = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    r = dmap.observe(bgr, yaw, pitch, time.time())
+    n_switch = sum(1 for cell in r.cells if cell[5] == "switch")
+    n_new = sum(1 for cell in r.cells if cell[5] == "new")
+    return r, n_switch, n_new, 1000 * (time.perf_counter() - start)
+
+
+async def look_map(observation_id: int, jpeg: bytes, yaw: int, pitch: int, settle_seconds: float):
+    """look の写真を方向の地図に入れ、結果を DB に保存して返す（M8-3）。"""
+    global looks_since_save, last_look_at
+    # 計算（約 80 ms）は別の作業者（スレッド）でする。その間も体の電話の受け答え（生存確認など）は止まらない
+    r, n_switch, n_new, map_ms = await asyncio.to_thread(update_map, jpeg, yaw, pitch)
+    since_last = None if last_look_at is None else time.monotonic() - last_look_at
+    last_look_at = time.monotonic()
+    change_yaw, change_pitch = (float(r.change_at[0]), float(r.change_at[1])) if r.change_at else (None, None)
+    # 地図の数字は numpy の小数（float32）のことがある。そのまま SQLite に入れると数字でなくバイト列になるので float() で直す
+    memory.save_novelty(observation_id, r.status, float(r.align_score), float(r.shift_deg[0]), float(r.shift_deg[1]),
+                        float(r.unknown), float(r.change_max), change_yaw, change_pitch, n_switch, n_new,
+                        settle_seconds, since_last, map_ms)
+    looks_since_save += 1
+    if looks_since_save >= MAP_SAVE_EVERY:
+        await asyncio.to_thread(save_map)
+        looks_since_save = 0
+    return r, n_switch, n_new
+
+
+def save_map():
+    """地図と、その絵を保存する。"""
+    dmap.save(MAP_PATH)
+    cv2.imwrite(str(MAP_IMAGE), dmap.render())
 
 
 def now() -> str:
@@ -238,8 +289,10 @@ async def patrol():
             if result is None:
                 print("画像が来ない（会話中？）")
             else:
-                path, text, seconds = result
+                path, text, seconds, (r, n_switch, n_new) = result
                 print(f"{now()} 見た ({yaw}, {pitch})：{path.name} (VLM {seconds:.1f} 秒)\n  説明文 {text}")
+                at = f"({r.change_at[0]:.0f}, {r.change_at[1]:.0f})" if r.change_at else "-"
+                print(f"  地図 {r.status} 未知 {r.unknown:.2f} 変化 {r.change_max:.1f} @ {at} 切替 {n_switch} 知らない {n_new}")
         except Exception as e:
             print(e)
 
@@ -301,8 +354,9 @@ async def command_loop():
             if result is None:
                 print("画像が来ない（会話中？）")
             else:
-                path, text, seconds = result
+                path, text, seconds, (r, n_switch, n_new) = result
                 print(f"  見た：{path.name} (VLM {seconds:.1f} 秒)\n  説明文 {text}")
+                print(f"  地図 {r.status} 未知 {r.unknown:.2f} 変化 {r.change_max:.1f} 切替 {n_switch} 知らない {n_new}")
             continue
             
 

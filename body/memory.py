@@ -31,7 +31,27 @@ def connect() -> sqlite3.Connection:
     db.execute(
         "CREATE TABLE IF NOT EXISTS observations (id INTEGER PRIMARY KEY, time TEXT, yaw INTEGER, pitch INTEGER, description TEXT, image TEXT, vlm_seconds REAL)"
     )
+    # 見るたびの新しさ（M8-3）。observation_id は observations の id（どの写真の結果か）
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS novelty (observation_id INTEGER, status TEXT, align_score REAL, "
+        "shift_yaw REAL, shift_pitch REAL, unknown REAL, change_max REAL, change_yaw REAL, change_pitch REAL, "
+        "n_switch INTEGER, n_new INTEGER, settle_seconds REAL, since_last_look REAL, map_ms REAL)"
+    )
     return db
+
+
+def save_novelty(observation_id: int, status: str, align_score: float, shift_yaw: float, shift_pitch: float,
+                 unknown: float, change_max: float, change_yaw, change_pitch, n_switch: int, n_new: int,
+                 settle_seconds: float, since_last_look, map_ms: float):
+    """方向の地図の結果を 1 行入れる（M8-3）。change_yaw・change_pitch・since_last_look は None（なし）でもよい。"""
+    with connect() as db:
+        db.execute(
+            "INSERT INTO novelty (observation_id, status, align_score, shift_yaw, shift_pitch, unknown, change_max, "
+            "change_yaw, change_pitch, n_switch, n_new, settle_seconds, since_last_look, map_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (observation_id, status, align_score, shift_yaw, shift_pitch, unknown, change_max,
+             change_yaw, change_pitch, n_switch, n_new, settle_seconds, since_last_look, map_ms),
+        )
 
 
 def save(yaw: int, pitch: int, description: str, image: str, vlm_seconds: float) -> int:

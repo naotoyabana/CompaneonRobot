@@ -5,3 +5,5 @@ firmware/logs/
 body/captures/
 __pycache__/
 body/observations.db
+body/direction_map.npz
+body/direction_map.jpg
