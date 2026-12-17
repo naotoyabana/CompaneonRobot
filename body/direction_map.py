@@ -4,19 +4,28 @@
 - 部屋を「スタックチャンから見た方向」で表した 1 枚の大きな写真（パノラマ）を地図にする。
   横は左右の角度（yaw）、縦は上下の角度（pitch）。1 度 ≒ 6 ピクセルで、写真と同じ細かさ（M7-2 で測った）。
 - 地図を 5 度ずつのマスに分け、マスごとに次を覚えておく：
-    見た回数（古いほど薄れる）、最後に見た時刻、ふだんの差の平均とばらつき
+    見た回数（古いほど薄れる）、最後に見た時刻、
+    **見た目を最大 MODES 個**（例：席なら「誰もいない」と「人が座っている」）。見た目ごとに
+      粗い見た目（マスを DESC×DESC の色にしたもの）とその揺れ、細かい写真（ピクセル）、ふだんの差の平均とばらつき
 - 写真が来たら：
     1. 首の角度から、地図のどこに来るかを計算する
     2. 地図と照らし合わせて位置を合わせる（首は ±1〜2 度ずれるので）
-    3. 地図の同じ場所と色を比べて、マスごとの「差」を出す
-    4. 変化 =（差 − ふだんの差）÷ ふだんのばらつき。見たことのないマスは「変化」ではなく「未知」
-    5. 地図を更新する（写真を少しずつ混ぜる。ふだんの差の統計も更新）
+    3. マスごとに 2 段で比べる（M8-2 の b、2026-12-17 に決定）：
+       1 段目（match_mode）：粗い見た目で、覚えた見た目のどれに当たるかを決める
+         → "same"（前と同じ見た目＝ふだんどおり。座ったまま動く人）
+           "switch"（前と違う、知っている見た目に切り替わった＝人が来た・いなくなった）
+           "new"（どれにも近くない＝知らない見た目）、"first"（そのマスを初めてちゃんと見た）
+       2 段目（compare_mode）：当たった見た目の細かい写真と色を比べる
+         変化 =（差 − その見た目のふだんの差）÷ その見た目のふだんのばらつき（置かれた缶のような小さな物）
+       見たことのないマスは「変化」ではなく「未知」
+    4. 地図を更新する（見た目ごとの写真と統計、位置合わせ用の 1 枚の地図）
 
 使い方：
     m = DirectionMap()                      # または DirectionMap.load(パス)
     r = m.observe(写真(BGR), yaw, pitch, 時刻(秒))
     r.change_max, r.change_at, r.unknown    # 一番大きい変化、その方向 (yaw, pitch)、未知の度合い(0〜1)
-    cv2.imwrite("map.jpg", m.render(r))     # 地図に、今の写真の変化（赤）と未知（青）を重ねた絵
+    r.cells                                 # マスごとの (cx, cy, 差, 変化, 未知, 見た目の判定)
+    cv2.imwrite("map.jpg", m.render(r))     # 地図に、今の写真の変化（赤）・未知（青）・切り替わり（S）・知らない見た目（N）を重ねた絵
     m.save(パス)
 
 numpy と opencv-python-headless が要る（呼ぶ側のスクリプトの dependencies に書く）。
@@ -55,6 +64,15 @@ BIG_CHANGE = 3.0         # これ以上の変化は「ふだん」の統計に�
 UNKNOWN_K = 2.0          # 未知の減り方（見た回数がこのくらいで、未知が 1 → 約 0.37 に）
 HALF_LIFE_H = 6.0        # 見た回数が半分に薄れるまでの時間（時間）
 MIN_COVER = 0.3          # マスの面積のうち、これだけ写っていればそのマスを数える
+
+# ---- 見た目を複数覚える（M8-2 の b。2026-12-17 に 12/03・12/05 の写真で試して決めた数字）
+MODES = 3                # マスごとに覚える見た目の数
+DESC = 4                 # 粗い見た目：マスを DESC×DESC に縮めた色（4×4×3＝48 個の数字）
+MODE_K = 3.0             # 粗い見た目が、その見た目の揺れの何倍より離れていたら「別の見た目」
+MODE_ALPHA = 0.1         # 粗い見た目とその揺れを更新する割合
+MIN_SPREAD = 40.0        # 粗い見た目の揺れの下限（ほとんど揺れない見た目で、少しの違いを「別の見た目」にしないように）
+INIT_SPREAD = 100.0      # 新しい見た目の最初の揺れ
+FULL_COVER = 0.9         # 1 段目は、マスがほぼ全部写っているときだけ（端だけ写ったマスで見た目を決めない）
 
 
 def yaw_pitch_to_px(yaw: float, pitch: float) -> tuple[float, float]:
@@ -97,7 +115,7 @@ class Result:
     unknown: float               # 未知の度合い（写ったマスの平均、0〜1）
     change_max: float            # 一番大きい変化（何も変わらなければ 0〜2 くらい）
     change_at: tuple | None      # その方向 (yaw, pitch)
-    cells: list = field(default_factory=list)  # 写ったマスごとの (cx, cy, 差, 変化 or None, 未知)
+    cells: list = field(default_factory=list)  # 写ったマスごとの (cx, cy, 差, 変化 or None, 未知, 見た目の判定 or None)
 
 
 class DirectionMap:
@@ -106,9 +124,16 @@ class DirectionMap:
         self.seen = np.zeros((PANO_H, PANO_W), bool)             # ピクセルごとに、一度でも写ったか
         self.count = np.zeros((NY, NX), np.float32)             # マスごとの見た回数（最後に見た時点）
         self.last = np.zeros((NY, NX), np.float64)              # マスごとの最後に見た時刻（秒、0 は未見）
-        self.stats_n = np.zeros((NY, NX), np.float32)           # ふだんの差を何回数えたか
-        self.d_mean = np.zeros((NY, NX), np.float32)            # ふだんの差の平均
-        self.d_var = np.zeros((NY, NX), np.float32)             # ふだんの差のばらつき（分散）
+        # 見た目ごと（最後の次元が見た目の番号 0〜MODES-1）
+        self.mode_desc = np.zeros((NY, NX, MODES, DESC * DESC * 3), np.float32)  # 粗い見た目
+        self.mode_spread2 = np.zeros((NY, NX, MODES), np.float32)  # 粗い見た目の揺れ（の 2 乗）
+        self.mode_weight = np.zeros((NY, NX, MODES), np.float32)   # その見た目に何回当たったか。0 は空き
+        self.mode_now = np.full((NY, NX), -1, np.int8)             # 前回当たった見た目（-1 はまだない）
+        self.mode_pano = np.zeros((MODES, PANO_H, PANO_W, 3), np.float32)  # 見た目ごとの細かい写真（全体の明るさを引いた Lab）
+        self.mode_seen = np.zeros((MODES, PANO_H, PANO_W), bool)   # その見た目の写真がある所
+        self.stats_n = np.zeros((NY, NX, MODES), np.float32)       # ふだんの差を何回数えたか
+        self.d_mean = np.zeros((NY, NX, MODES), np.float32)        # ふだんの差の平均
+        self.d_var = np.zeros((NY, NX, MODES), np.float32)         # ふだんの差のばらつき（分散）
         # 地図のピクセル → マスの番号（cy * NX + cx）の早見表
         cu = (np.arange(PANO_W) / CELL_W).astype(int)
         cv = (np.arange(PANO_H) / CELL_H).astype(int)
@@ -168,15 +193,9 @@ class DirectionMap:
         # 2. 位置合わせ
         lab = prepare(bgr)
         dx, dy, status, score = self.align(lab[..., 0], x0, y0)
-        # TODO 27：status が "failed"（地図はあるのに合わない）の写真の扱いを、下の 4. の中に書く。
-        #   決まり（2026-12-05 に試して決めた）：
-        #     ・地図には首の角度のまま貼る（align は failed のときずれ 0 を返すので、ここは何もしなくてよい）
-        #       → 捨てると地図が育たず、次も合わない、が続いてしまった（226 枚中 136 枚が failed になった）
-        #     ・ただし、位置が確かでないので「変化」は出さない（ch は None のまま）
-        #     ・同じ理由で、ふだんの差の統計（update_stats）にも混ぜない
-        #     ・見た回数（count）と最後に見た時刻（last）は、今までどおり更新する
-        #   4. の中の 2 つの if（変化を計算するか／統計に混ぜるか）に、「status が failed でないとき」という条件を足す。
-        #   条件を 2 つともに満たすときは and でつなぐ。（ ）で囲むと、どこまでが 1 つの条件かがはっきりする。
+        # 位置合わせに失敗した（"failed"）写真の決まり（TODO 27、2026-12-05）：地図には首の角度のまま貼るが、
+        # 位置が確かでないので「変化」は出さず、見た目も決めず（1 段目をしない）、ふだんの差の統計にも混ぜない。
+        # 捨てると地図が育たず、次も合わない、が続いた（226 枚中 136 枚が failed になった）
         x0, y0 = x0 + dx, y0 + dy
         # 写真のうち、地図の範囲に入る部分
         px0, py0 = max(-x0, 0), max(-y0, 0)
@@ -185,48 +204,132 @@ class DirectionMap:
         area = (slice(y0 + py0, y0 + py1), slice(x0 + px0, x0 + px1))
         pano, seen, idx = self.pano[area], self.seen[area], self.cell_index[area]  # 地図の同じ場所（書き換えると地図も変わる）
 
-        # 3. ピクセルごとの差（全体の明るさの違いは先に引く：カメラの自動の明るさ調整に負けないように）
-        d = np.zeros(seen.shape, np.float32)
-        if seen.sum() > 100:
-            a = photo - photo[seen].mean(0)
-            b = pano - pano[seen].mean(0)
-            d = np.linalg.norm(a - b, axis=-1)
+        # 写真全体の明るさ・色みを引いておく（カメラの自動の明るさ調整に負けないように）
+        photo_n = photo - photo.reshape(-1, 3).mean(0)
 
-        # マスごとに集める（bincount：マスの番号ごとに数を数える／足し合わせる）
+        # マスごとに集める（bincount：マスの番号ごとに数を数える）
         ncell = NX * NY
-        n_all = np.bincount(idx.ravel(), minlength=ncell)                          # 写ったピクセル数
-        n_seen = np.bincount(idx.ravel(), weights=seen.ravel(), minlength=ncell)   # そのうち地図にあったピクセル数
-        d_sum = np.bincount(idx.ravel(), weights=(d * seen).ravel(), minlength=ncell)
-        cover = MIN_COVER * CELL_W * CELL_H
+        n_all = np.bincount(idx.ravel(), minlength=ncell)          # 写ったピクセル数
+        cell_area = CELL_W * CELL_H
 
-        # 4. マスごとに 変化 と 未知
+        # 3. マスごとに 2 段で比べる。あわせて未知
         eff = self.effective_count(now)
         cells, unknowns = [], []
         best, best_at = 0.0, None
-        for c in np.nonzero(n_all >= cover)[0]:
+        for c in np.nonzero(n_all >= MIN_COVER * cell_area)[0]:
             cy, cx = divmod(int(c), NX)
             unk = self.unknown_of(eff[cy, cx])
             unknowns.append(unk)
+            mask = idx == c                          # 写真のうち、このマスのピクセル
+            prev = int(self.mode_now[cy, cx])         # 前回当たった見た目
+            kind = None
+            # 1 段目：どの見た目か（マスがほぼ全部写っていて、位置合わせに失敗していないときだけ）
+            if status != "failed" and n_all[c] >= FULL_COVER * cell_area:
+                ys, xs = np.nonzero(mask)
+                block = photo_n[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+                desc = cv2.resize(block, (DESC, DESC), interpolation=cv2.INTER_AREA).ravel()
+                j, kind = self.match_mode(cy, cx, desc)
+            else:
+                j = prev                             # 1 段目をしないときは、前回の見た目と比べる
+            # 2 段目：その見た目の細かい写真と比べる
             dc, ch = None, None
-            if n_seen[c] >= cover:                  # 前にも見たマス：差がある
-                dc = float(d_sum[c] / n_seen[c])
-                if self.stats_n[cy, cx] >= MIN_STATS and status != "failed":
-                    ch = self.change_of(dc, self.d_mean[cy, cx], self.d_var[cy, cx])
-                    if ch > best:
-                        best = ch
-                        best_at = px_to_yaw_pitch((cx + 0.5) * CELL_W, (cy + 0.5) * CELL_H)
-                if status != "failed" and (ch is None or ch < BIG_CHANGE):   # 大きな変化は「ふだん」に混ぜない
-                    self.update_stats(cy, cx, dc)
-            cells.append((cx, cy, dc, ch, unk))
+            if j >= 0:
+                dc, ch = self.compare_mode(cy, cx, j, kind, prev, status, mask,
+                                           photo_n, self.mode_pano[j][area], self.mode_seen[j][area])
+                if ch is not None and ch > best:
+                    best = ch
+                    best_at = px_to_yaw_pitch((cx + 0.5) * CELL_W, (cy + 0.5) * CELL_H)
+            cells.append((cx, cy, dc, ch, unk, kind))
             self.count[cy, cx] = eff[cy, cx] + 1
             self.last[cy, cx] = now
 
-        # 5. 地図の写真を更新
+        # 4. 位置合わせ用の地図（1 枚）を更新
         self.update_pano(pano, seen, photo)
         seen[:] = True
 
         return Result(now, yaw, pitch, (dx / PX_PER_DEG_X, -dy / PX_PER_DEG_Y), status, score,
                       float(np.mean(unknowns)) if unknowns else 1.0, best, best_at, cells)
+
+    # ---- 2 段で比べる
+    def match_mode(self, cy: int, cx: int, desc: np.ndarray) -> tuple[int, str]:
+        """1 段目：マス (cx, cy) の粗い見た目 desc が、覚えた見た目のどれに当たるかを決め、覚えた見た目を更新する。
+
+        戻り値：(当たった見た目の番号, 判定)。判定は "first"／"same"／"switch"／"new"
+        """
+        # このマスの見た目の記憶（地図の配列のその部分を指す。書き換えると地図も変わる）
+        w = self.mode_weight[cy, cx]     # 見た目ごとの「当たった（＝選ばれた）回数」。0 は空き
+        s2 = self.mode_spread2[cy, cx]   # 見た目ごとの揺れの 2 乗
+        md = self.mode_desc[cy, cx]      # 見た目ごとの粗い見た目（MODES 行 × 48 個）
+        cur = int(self.mode_now[cy, cx]) # 前回選ばれた見た目の番号（-1 はまだない）
+
+        # (1) まだ何も覚えていない → 番号 0 に覚えて "first"
+        if not (w > 0).any():
+            md[0], w[0], s2[0] = desc, 1, INIT_SPREAD ** 2
+            self.mode_now[cy, cx] = 0
+            return 0, "first"
+
+        # (2) 覚えた見た目それぞれとの距離と、揺れの何倍か（空きは無限大にして選ばれないように）
+        dist = np.linalg.norm(md - desc, axis=1)
+        z = np.where(w > 0, dist / np.sqrt(np.maximum(s2, 1e-6)), np.inf)
+
+        # (3) どの見た目を選ぶか：前回の見た目に十分近ければそのまま（行ったり来たりしない）、そうでなければ一番近い見た目
+        if cur >= 0 and z[cur] < MODE_K:
+            j = cur
+        else:
+            j = int(np.argmin(z))
+
+        # (4) 揺れの MODE_K 倍より近い → 知っている見た目。前回と同じなら "same"、違えば "switch"
+        if z[j] < MODE_K:
+            kind = "same" if j == cur else "switch"
+            md[j] += MODE_ALPHA * (desc - md[j])                                       # 粗い見た目を少し今に近づける
+            s2[j] = max(s2[j] + MODE_ALPHA * (dist[j] ** 2 - s2[j]), MIN_SPREAD ** 2)  # 揺れを少し更新（下限あり）
+            w[j] += 1
+        # どれにも近くない → 知らない見た目 "new"。空き（なければ一番選ばれた回数の少ない見た目）に覚える
+        else:
+            kind = "new"
+            j = int(np.argmin(np.where(w > 0, w, -1)))
+            md[j], w[j], s2[j] = desc, 1, INIT_SPREAD ** 2
+
+        # (5) 今回選ばれた見た目を覚えておく
+        self.mode_now[cy, cx] = j
+        return j, kind
+
+    def compare_mode(self, cy, cx, j, kind, prev, status, mask, photo_n, mp, ms):
+        """2 段目：マス (cx, cy) を、見た目 j の細かい写真 mp と比べて (差, 変化) を返し、見た目 j の写真と統計を更新する。"""
+        cover = MIN_COVER * CELL_W * CELL_H
+
+        # (1) 新しい見た目を覚えたばかり：細かい写真を今の写真で作る。比べる相手がまだないので変化は出さない
+        if kind in ("first", "new"):
+            mp[mask] = photo_n[mask]
+            ms[mask] = True
+            if kind == "new" and prev >= 0:
+                # ふだんの揺れは場所で決まる部分が大きいので、前の見た目の統計を引き継ぐ
+                # （0 から数え直すと揺れを小さく見積もり、何もない時間の誤報が 1.7% → 2.9% に増えた。2026-12-17）
+                self.stats_n[cy, cx, j] = self.stats_n[cy, cx, prev]
+                self.d_mean[cy, cx, j] = self.d_mean[cy, cx, prev]
+                self.d_var[cy, cx, j] = self.d_var[cy, cx, prev]
+            else:
+                self.stats_n[cy, cx, j] = 0
+            return None, None
+
+        # (2) 見た目 j の細かい写真と比べる
+        both = mask & ms                      # このマスで、見た目 j の写真がある所
+        dc, ch = None, None
+        if both.sum() >= cover:
+            dc = float(np.linalg.norm(photo_n[both] - mp[both], axis=-1).mean())   # 色の差の平均
+            if status != "failed" and self.stats_n[cy, cx, j] >= MIN_STATS:
+                ch = self.change_of(dc, self.d_mean[cy, cx, j], self.d_var[cy, cx, j])
+            if status != "failed" and (ch is None or ch < BIG_CHANGE):          # 大きな変化は「ふだん」に混ぜない
+                self.update_stats(cy, cx, j, dc)
+
+        # (3) 見た目 j の細かい写真に今の写真を混ぜる（位置が確かでない failed のときは混ぜない）
+        if status != "failed":
+            new = mask & ~ms                  # まだ写真がない所はそのまま入れる
+            mp[new] = photo_n[new]
+            ms[new] = True
+            mp[both] += PANO_ALPHA * (photo_n[both] - mp[both])
+
+        return dc, ch
 
     # ---- 式（TODO）
     @staticmethod
@@ -244,21 +347,17 @@ class DirectionMap:
         #   √ は math.sqrt。VAR_FLOOR を足すのは、ばらつきが 0 に近いマスで割り算が爆発しないように。
         return (d - mean) / ((var + VAR_FLOOR) ** 0.5)
 
-    def update_stats(self, cy: int, cx: int, d: float):
-        """マス (cx, cy) の「ふだんの差」の平均とばらつきに、今回の差 d を少し混ぜる。"""
-        if self.stats_n[cy, cx] == 0:            # 初めて：そのまま覚える
-            self.d_mean[cy, cx] = d
-            self.d_var[cy, cx] = 0
+    def update_stats(self, cy: int, cx: int, j: int, d: float):
+        """マス (cx, cy) の見た目 j の「ふだんの差」の平均とばらつきに、今回の差 d を少し混ぜる。"""
+        # TODO 24 の式を、見た目ごと（[cy, cx, j]）にしたもの
+        if self.stats_n[cy, cx, j] == 0:            # 初めて：そのまま覚える
+            self.d_mean[cy, cx, j] = d
+            self.d_var[cy, cx, j] = 0
         else:
-            # TODO 24：平均とばらつきを STATS_BETA の割合で更新する（指数移動平均：古いものほど影響が小さくなる平均）。
-            #   ずれ = d − 今の平均（self.d_mean[cy, cx]）
-            #   平均 に STATS_BETA × ずれ を足す
-            #   ばらつき に STATS_BETA ×（ずれ × ずれ − 今のばらつき（self.d_var[cy, cx])）を足す
-            #   （+= を使うと「足し込む」を 1 行で書ける）
-            zure = d - self.d_mean[cy, cx]
-            self.d_mean[cy, cx] += STATS_BETA * zure
-            self.d_var[cy, cx] += STATS_BETA * (zure * zure - self.d_var[cy, cx])
-        self.stats_n[cy, cx] += 1
+            zure = d - self.d_mean[cy, cx, j]
+            self.d_mean[cy, cx, j] += STATS_BETA * zure
+            self.d_var[cy, cx, j] += STATS_BETA * (zure * zure - self.d_var[cy, cx, j])
+        self.stats_n[cy, cx, j] += 1
 
     @staticmethod
     def update_pano(pano: np.ndarray, seen: np.ndarray, photo: np.ndarray):
@@ -283,7 +382,7 @@ class DirectionMap:
         img[~self.seen] = (40, 40, 40)
         if result is None:
             return img
-        for cx, cy, dc, ch, unk in result.cells:
+        for cx, cy, dc, ch, unk, kind in result.cells:
             if ch is None:
                 color, a = (255, 128, 0), 0.4 * unk + 0.1
             else:
@@ -291,13 +390,17 @@ class DirectionMap:
             x0, y0 = int(cx * CELL_W), int(cy * CELL_H)
             x1, y1 = int((cx + 1) * CELL_W), int((cy + 1) * CELL_H)
             img[y0:y1, x0:x1] = (img[y0:y1, x0:x1] * (1 - a) + np.array(color) * a).astype(np.uint8)
+            if kind in ("switch", "new"):           # 切り替わり（S）、知らない見た目（N）
+                cv2.putText(img, "S" if kind == "switch" else "N", (x0 + 8, y0 + 22), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.6, (0, 255, 255), 2)
         u, v = yaw_pitch_to_px(result.yaw + result.shift_deg[0], result.pitch + result.shift_deg[1])
         cv2.rectangle(img, (int(u - PHOTO_W / 2), int(v - PHOTO_H / 2)),
                       (int(u + PHOTO_W / 2), int(v + PHOTO_H / 2)), (255, 255, 255), 1)
         return img
 
     # ---- 保存と読み込み（体サーバーを起動し直しても続きから）
-    KEYS = ("pano", "seen", "count", "last", "stats_n", "d_mean", "d_var")
+    KEYS = ("pano", "seen", "count", "last", "mode_desc", "mode_spread2", "mode_weight", "mode_now",
+            "mode_pano", "mode_seen", "stats_n", "d_mean", "d_var")
 
     def save(self, path):
         np.savez_compressed(path, **{k: getattr(self, k) for k in self.KEYS})
