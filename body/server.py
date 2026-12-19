@@ -72,6 +72,10 @@ PATROL_PITCH = (3, 15)     # 上下（最小, 最大）。動けるのは 3〜87
 MAP_PATH = Path(__file__).parent / "direction_map.npz"    # 地図の保存先（GitHub には上げない）
 MAP_IMAGE = Path(__file__).parent / "direction_map.jpg"   # 地図の絵（目で見る用）
 MAP_SAVE_EVERY = 30                                        # 何回見るごとに保存するか（10 秒ごとなら約 7 分）
+# スタックチャンの電源を入れ直したら地図を作り直す。つながったときの hello に入っている「起動してからの秒数」
+# （ファームの hal_ws_avatar.cpp、2026-12-17）がこれ未満なら、電源を入れ直したとみなす。
+# Wi-Fi の都合でつなぎ直しただけ（1 時間に数回）のときは、起動してから長いので作り直さない
+REBOOT_UPTIME = 120
 
 
 def make_packet(kind: int, payload: bytes = b"") -> bytes:
@@ -152,6 +156,7 @@ async def handle_robot(ws):
         async for message in ws:  # 届くたびに 1 回まわる
             if isinstance(message, str):  # 文字（最初の hello など）
                 print(f"文字：{message}")
+                check_reboot(message)
                 if message == "camera stream stopped":
                     print(f"  画像を {count} 枚保存した（captures/）")
                     count = 0
@@ -192,6 +197,29 @@ async def handle_robot(ws):
             print("切れた")
         else:
             print("古い電話を片付けた（新しい電話はつながったまま）")
+
+
+def check_reboot(message: str):
+    """hello の「起動してからの秒数」が短ければ、電源を入れ直したとみなして地図を作り直す。"""
+    try:
+        hello = json.loads(message)
+    except ValueError:
+        return  # JSON でない文字（camera stream started など）
+    if not isinstance(hello, dict) or hello.get("type") != "hello":
+        return
+    uptime = hello.get("uptime")  # 古いファームは送ってこない（None）→ 作り直さない
+    if uptime is not None and uptime < REBOOT_UPTIME:
+        asyncio.create_task(reset_map(f"スタックチャンが起動して {uptime} 秒"))
+
+
+async def reset_map(reason: str):
+    """方向の地図を新しく作り直す。本体の向きが変わったかもしれないので、古い地図と比べないようにする（M9 まで）。"""
+    global dmap, looks_since_save, last_look_at
+    async with look_lock:  # 見ている最中（地図に入れている最中）には入れ替えない
+        dmap = DirectionMap()
+        looks_since_save = 0
+        last_look_at = None
+    print(f"{now()} 地図を作り直した（{reason}）")
 
 
 async def look(yaw: int, pitch: int):
